@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>WebGPU Doom</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="toolbar">
+  <span class="c-title">WebGPU Doom</span>
+  <span class="spacer"></span>
+  <button type="button" class="c-controls" id="controls-btn" aria-expanded="false" aria-controls="controls-panel">Controls <span class="ctrl-caret" aria-hidden="true">▾</span></button>
+</div>
+<div id="stage">
+  <canvas id="screen" tabindex="0"></canvas>
+</div>
+<script type="module">
+import Stats from './stats.module.js';
+window.Stats = Stats;
+</script>
+<script type="module" src="./dist/doom.js"></script>
+</body>
+</html>
