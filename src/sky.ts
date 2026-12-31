@@ -9,12 +9,14 @@
 // so cloud bands stay straight across wide FOVs without spherical bending.
 //
 // Sky draws in two depth-tested sub-passes after level geometry:
-//   1. polyPipeline: F_SKY1 ceiling/floor polygons and sky-both-sides upper
-//      steps (depthCompare: 'less', depthWrite: true, cullMode: 'back') so sky
-//      overwrites and occludes tall indoor rooms behind low outdoor walls.
+//   1. polyPipeline: vertical sky occlusion curtains above F_SKY1 boundary walls
+//      (1-sided, sky-to-indoor, and closed sky-to-sky) plus F_SKY1 floor planes
+//      (depthCompare: 'less', depthWrite: true, cullMode: 'back') so sky
+//      overwrites and occludes tall indoor rooms behind low outdoor walls
+//      without letting low sky ceilings clip taller adjacent outdoor buildings.
 //   2. bgPipeline: far-plane full-screen backdrop at clip.z = 1.0
-//      (depthCompare: 'less-equal', depthWrite: false) as a fallback for any
-//      uncovered void pixels (e.g. freecam outside the map).
+//      (depthCompare: 'less-equal', depthWrite: false) for open overhead sky
+//      and any uncovered void pixels (e.g. freecam outside the map).
 //
 // Sky is always drawn full bright (exempt from COLORMAP and Invulnerability
 // fixedMap == 32), while still respecting PLAYPAL paletteRow tints (pain,

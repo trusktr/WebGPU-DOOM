@@ -65,9 +65,11 @@ export interface LevelGeometry {
   maskedCount: number;
   /** Per-sector world-space AABBs enclosing each liquid floor sector (empty when none). */
   liquidBounds: LiquidSectorBounds[];
-  /** Depth-tested sky polygons (pos.xyz, 12 bytes/vert) for F_SKY1 ceilings,
-   *  floors, and sky-both-sides height steps — prevents tall rooms behind low
-   *  outdoor sky ceilings from bleeding through the sky. */
+  /** Depth-tested sky polygons (pos.xyz, 12 bytes/vert): vertical sky curtains
+   *  rising above F_SKY1 boundary walls (1-sided, sky-to-indoor, and closed
+   *  sky-to-sky) plus F_SKY1 floor planes — occludes tall rooms behind low
+   *  outdoor perimeter walls without letting low sky ceilings clip taller
+   *  adjacent outdoor buildings. */
   skyVertices: Float32Array<ArrayBuffer>;
   skyCount: number;
   /** Every texture referenced, in layer order. */
@@ -339,6 +341,21 @@ export function buildLevelGeometry(
     skyScratch[sn] = x; skyScratch[sn + 1] = y; skyScratch[sn + 2] = z;
     sn += 3;
   };
+  const skyWall = (ax: number, az: number, bx: number, bz: number, botH: number, topH: number): void => {
+    if (topH <= botH) return;
+    skyVert(ax, topH, az); skyVert(bx, botH, bz); skyVert(bx, topH, bz);
+    skyVert(ax, topH, az); skyVert(ax, botH, az); skyVert(bx, botH, bz);
+  };
+
+  // Top Y for vertical sky occlusion curtains: strictly above every sector
+  // ceiling in the map (+ headroom for tall sprites standing on the highest
+  // floor) so no ray from inside the level can sneak over a sky boundary wall
+  // and reveal indoor rooms behind it, while remaining well inside far=20000.
+  let maxSectorCeil = -Infinity;
+  for (const sec of map.sectors) {
+    if (sec.ceilingHeight > maxSectorCeil) maxSectorCeil = sec.ceilingHeight;
+  }
+  const skyCeilTop = (maxSectorCeil === -Infinity ? 0 : maxSectorCeil) + 1024;
 
   // ---- floors and ceilings ------------------------------------------------
   for (let i = 0; i < cells.length; i++) {
@@ -358,12 +375,20 @@ export function buildLevelGeometry(
       [sec.ceilingPic, sec.ceilingHeight, true, SURF_CEILING, secFlags & ~SPC_FLOOR_ONLY],
     ] as const) {
       if (pic === 'F_SKY1') {
-        // Emit sky plane as depth-tested polygon (CCW facing inward: downward
-        // for ceilings, upward for floors) so sky occludes tall rooms behind it
-        // while back-face culling prevents viewing a low sky ceiling from above.
-        for (let k = 1; k < poly.length - 1; k++) {
-          const tri = flip ? [poly[k + 1], poly[k], poly[0]] : [poly[0], poly[k], poly[k + 1]];
-          for (const p of tri) skyVert(p.x, height, mapYToWorldZ(p.y));
+        // Sky ceilings are NEVER emitted as horizontal planes at sec.ceilingHeight:
+        // in 3D, a low F_SKY1 ceiling slab (e.g. E1M1 courtyard perimeter
+        // Sectors 20/47 at ceil=24, or E1M7 Sector 99 at ceil=72) would write to
+        // the depth buffer in front of taller adjacent outdoor buildings and
+        // slice them off. Instead, vertical sky curtains on the true sky
+        // boundary walls handle occlusion behind outdoor rims while the far-plane
+        // sky backdrop fills open overhead sky.
+        // Sky floors (rare Doom II/PWAD sky pits) have no sky-hack in vanilla
+        // r_segs.c and remain upward-facing horizontal planes at sec.floorHeight.
+        if (kind === SURF_FLOOR) {
+          for (let k = 1; k < poly.length - 1; k++) {
+            const tri = [poly[0], poly[k], poly[k + 1]];
+            for (const p of tri) skyVert(p.x, height, mapYToWorldZ(p.y));
+          }
         }
         continue;
       }
@@ -460,6 +485,12 @@ export function buildLevelGeometry(
           : frontSec.ceilingHeight;
         quad(front.midTexture, frontSec.ceilingHeight, frontSec.floorHeight, top + front.rowOffset, SURF_WALL_SOLID);
       }
+      // r_bsp.c clipsolid + r_segs.c: a 1-sided wall in an F_SKY1 sector closes
+      // the column completely above frontSec.ceilingHeight so taller indoor
+      // rooms behind a low outdoor perimeter wall never bleed through the sky.
+      if (frontSec.ceilingPic === 'F_SKY1') {
+        skyWall(a.x, mapYToWorldZ(a.y), b.x, mapYToWorldZ(b.y), frontSec.ceilingHeight, skyCeilTop);
+      }
       continue;
     }
 
@@ -475,19 +506,33 @@ export function buildLevelGeometry(
     // never draws the top texture there. It lets a mapper step the ceiling down
     // across an outdoor line without the drop becoming a visible wall: the sky
     // is a backdrop, not a surface, so there is nothing for the wall to sit
-    // under. Skip the quad and the sky pass fills those pixels instead.
+    // under.
     //
-    // Six lines on E1M1 alone rely on it, including the 192-unit STARTAN3 slab
-    // that otherwise hangs over the hallway at (2488,-3648).
-    // Instead of skipping completely, emit a front-facing CCW sky quad so tall
-    // indoor geometry behind the lower outdoor sector is cleanly occluded.
-    const skyBothSides = frontSec.ceilingPic === 'F_SKY1' && backSec.ceilingPic === 'F_SKY1';
-    if (skyBothSides && frontSec.ceilingHeight > backSec.ceilingHeight) {
+    // Vertical sky occlusion curtains mirror vanilla r_bsp.c / r_segs.c column
+    // clipping exactly:
+    //   - Open sky-to-sky portals emit NO sky wall (so a low outdoor perimeter
+    //     sector never clips taller buildings in adjacent outdoor sectors, e.g.
+    //     E1M1 courtyard entryway Sector 22 beside Sectors 20/47, or E1M7
+    //     Sector 98 beside Sector 99).
+    //   - Closed sky-to-sky lines (r_bsp.c clipsolid: back.ceil <= front.floor
+    //     or back.floor >= front.ceil, e.g. E1M8 lowering Baron walls and Doom II
+    //     lowered-sky horizon walls) emit a vertical sky curtain from
+    //     max(front.floor, back.floor) up to skyCeilTop.
+    //   - Sky-to-indoor boundaries (front is F_SKY1, back is not) emit a
+    //     vertical sky curtain above front.ceilingHeight up to skyCeilTop,
+    //     hiding any taller indoor sector behind the doorway/window.
+    const frontSky = frontSec.ceilingPic === 'F_SKY1';
+    const backSky = backSec.ceilingPic === 'F_SKY1';
+    const skyBothSides = frontSky && backSky;
+    if (frontSky) {
       const az = mapYToWorldZ(a.y), bz = mapYToWorldZ(b.y);
-      const topH = frontSec.ceilingHeight, botH = backSec.ceilingHeight;
-      skyVert(a.x, topH, az); skyVert(b.x, botH, bz); skyVert(b.x, topH, bz);
-      skyVert(a.x, topH, az); skyVert(a.x, botH, az); skyVert(b.x, botH, bz);
-    } else if (!skyBothSides && frontSec.ceilingHeight > backSec.ceilingHeight && front.topTexture !== '-') {
+      if (!backSky) {
+        skyWall(a.x, az, b.x, bz, frontSec.ceilingHeight, skyCeilTop);
+      } else if (backSec.ceilingHeight <= frontSec.floorHeight || backSec.floorHeight >= frontSec.ceilingHeight) {
+        skyWall(a.x, az, b.x, bz, Math.max(frontSec.floorHeight, backSec.floorHeight), skyCeilTop);
+      }
+    }
+    if (!skyBothSides && frontSec.ceilingHeight > backSec.ceilingHeight && front.topTexture !== '-') {
       const t = wallTex.get(front.topTexture);
       if (t) {
         const top = ld.flags & ML_DONTPEGTOP

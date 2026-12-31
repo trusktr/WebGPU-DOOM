@@ -135,6 +135,142 @@ function buildChainsawScenario(autoAim: boolean): VisualScenario {
   };
 }
 
+function buildE1M1CourtyardSkyScenario(): VisualScenario {
+  const tb = new TimelineBuilder();
+  // Genuine vanilla Doom 1.9 walk (zero cheats) from E1M1 Hangar spawn through
+  // the computer room, zig-zag room, and secret wall door (L247) into the
+  // outdoor courtyard, exercising every sky-hack geometry boundary:
+  //   - Sector 20 / Sector 47 (ceil=24, F_SKY1) adjacent to taller Entryway
+  //     Building Sector 22 (ceil=64, F_SKY1) and main courtyard Sector 5 (ceil=216)
+  //   - Looking from low sky sector (24) at taller entryway building (64)
+  //   - Looking from high sky sector (216) across low sky sector (24) at building (64)
+  //   - Looking SE over Sector 47's low 1-sided outer wall (24) toward hidden
+  //     indoor Sector 56 (ceil=176) to verify true DOOM sky-hack occlusion.
+  tb.idle(1)
+    .turnDegrees(-16, 2)
+    .moveForward(50, 96)
+    .turnDegrees(-74, 4)
+    .moveForward(50, 26)
+    .use(24)               // open computer room door L151
+    .moveForward(50, 24)
+    .turnDegrees(-90, 4)
+    .moveForward(50, 10)
+    .turnDegrees(90, 4)
+    .moveForward(50, 62)
+    .turnDegrees(-64, 4)
+    .moveForward(50, 32)
+    .turnDegrees(-24, 3)
+    .moveForward(50, 52)
+    .idle(8)
+    .turnDegrees(-92, 4)
+    .moveForward(50, 14)
+    .use(28)               // open secret wall door L247
+    .moveForward(50, 32)
+    .turnDegrees(30, 3)
+    .moveForward(50, 26)
+    .turnDegrees(-30, 3)
+    .moveForward(50, 28)
+    .turnDegrees(-90, 4)
+    .moveForward(50, 22)
+    .idle(6)               // exited entryway building into courtyard (Sector 22)
+    .turnDegrees(108, 4)   // turn sharp left into Sector 20 (ceil=24, F_SKY1)
+    .moveForward(45, 22)
+    .idle(10)
+    .turnDegrees(148, 6)   // face ESE directly at Entryway Building (ceil=64) + L161
+    .idle(8)
+    .capture()
+    .turnDegrees(94, 4)    // step N into Sector 5 (ceil=216, F_SKY1)
+    .moveForward(40, 14)
+    .idle(6)
+    .turnDegrees(-116, 5)  // look SE across Sector 20 boundary (L252) at Entryway Building
+    .idle(8)
+    .capture()
+    .turnDegrees(36, 3)    // cross E past entryway into Sector 47 (ceil=24, F_SKY1)
+    .moveForward(50, 28)
+    .turnDegrees(-54, 3)
+    .moveForward(45, 22)
+    .idle(10)
+    .turnDegrees(-111, 6)  // look WSW from Sector 47 (closer to entryway!) at Entryway Building + L160
+    .idle(8)
+    .capture()
+    .turnDegrees(-96, 5)   // step slightly N into Sector 5 then face SE over L159/L160 (ceil=24)
+    .moveForward(40, 14)
+    .idle(6)
+    .turnDegrees(210, 7)   // look SE over L159/L160 (ceil=24) toward hidden indoor Sector 56 (ceil=176)!
+    .idle(6)
+    .capture();
+
+  const timeline = tb.build();
+  const [tSec20, tSec5, tSec47, tOccl] = timeline.captureTics;
+  return {
+    id: 'scripted-e1m1-courtyard-sky',
+    name: 'E1M1 Courtyard Sky-Hack & Entryway Building',
+    description:
+      'Walks through E1M1 secret door into the courtyard and verifies lower F_SKY1 perimeter sectors (ceil=24) never clip the taller entryway building (ceil=64) while still occluding taller indoor rooms (ceil=176) behind the low outer wall.',
+    kind: 'scripted',
+    episode: 1,
+    map: 1,
+    skill: 2,
+    noMonsters: true,
+    showMessages: false,
+    timeline,
+    frameLabels: {
+      [tSec20]: 'Sector 20 (ceil=24) -> Entryway Building (ceil=64)',
+      [tSec5]: 'Sector 5 (ceil=216) across L252 -> Entryway Building',
+      [tSec47]: 'Sector 47 (ceil=24) -> Entryway Building & L160',
+      [tOccl]: 'Sector 47 over L159/L160 (true sky-hack occlusion)',
+    },
+  };
+}
+
+function buildE1M7CourtyardSkyScenario(): VisualScenario {
+  const tb = new TimelineBuilder();
+  // E1M7 Computer Station: outdoor perimeter rim Sector 99 (ceil=72, light=144,
+  // F_SKY1) borders main courtyard Sector 98 (ceil=200, light=192, F_SKY1) —
+  // exercises mismatched sky ceiling heights AND mismatched sector light levels!
+  // Land at the SE corner of Sector 99's south rim (~(1985,-2599)) and look WNW
+  // along the low-sky rim toward the 200-tall Computer Station building in Sector 98.
+  tb.idle(1)
+    .cheat('idspispopd')
+    .turnDegrees(31, 3)
+    .moveForward(50, 224)
+    .cheat('idspispopd')
+    .idle(16)
+    .turnDegrees(-138, 6) // inside Sector 99 (ceil=72) facing WNW (~163 deg) along south rim at 200-tall building
+    .idle(8)
+    .capture()
+    .turnDegrees(-35, 3)  // step NW into Sector 98 (ceil=200)
+    .moveForward(45, 22)
+    .idle(10)
+    .turnDegrees(35, 3)   // face WNW at building from Sector 98
+    .idle(6)
+    .capture()
+    .turnDegrees(155, 7)  // face SSE from Sector 98 over Sector 99 low outer wall (ceil=72)
+    .idle(8)
+    .capture();
+
+  const timeline = tb.build();
+  const [tSec99, tSec98, tOuter] = timeline.captureTics;
+  return {
+    id: 'scripted-e1m7-courtyard-sky',
+    name: 'E1M7 Outer Courtyard Sky-Hack (Diff Ceiling & Light)',
+    description:
+      'Verifies E1M7 low-sky perimeter Sector 99 (ceil=72, light=144) never clips the 200-tall Computer Station building in Sector 98 (ceil=200, light=192), while outer wall sky curtains still occlude cleanly.',
+    kind: 'scripted',
+    episode: 1,
+    map: 7,
+    skill: 2,
+    noMonsters: true,
+    showMessages: false,
+    timeline,
+    frameLabels: {
+      [tSec99]: 'E1M7 Sector 99 (ceil=72) -> 200-tall building',
+      [tSec98]: 'E1M7 Sector 98 (ceil=200) -> building vista',
+      [tOuter]: 'E1M7 Sector 98 -> low outer rim Sector 99 (ceil=72)',
+    },
+  };
+}
+
 export const SCENARIOS: readonly VisualScenario[] = [
   {
     id: 'title-screen',
@@ -202,4 +338,6 @@ export const SCENARIOS: readonly VisualScenario[] = [
   buildScriptedWeaponsAndAutomapScenario(),
   buildChainsawScenario(true),
   buildChainsawScenario(false),
+  buildE1M1CourtyardSkyScenario(),
+  buildE1M7CourtyardSkyScenario(),
 ];

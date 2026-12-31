@@ -76,6 +76,13 @@ function parseTextureLump(
 
     const data = new Uint8Array(width * height * 2); // zero => uncovered
 
+    // r_data.c R_GenerateLookup / R_DrawColumnInCache: count patches per column.
+    // Single-patch columns read straight from the patch lump (ignoring originY),
+    // and multi-patch columns with negative originY clamp position to 0 without
+    // advancing the source pointer (so SKY1's oy=-8 in doom1.wad never shifts
+    // the sky up 8 texels or leaves an 8-row black band at the bottom).
+    const patches: Array<{ originX: number; originY: number; img: ReturnType<typeof decodePatch> }> = [];
+    const colPatchCount = new Uint16Array(width);
     for (let p = 0; p < patchCount; p++) {
       const po = ofs + 22 + p * 10;
       const originX = v.getInt16(po, true);
@@ -94,13 +101,23 @@ function parseTextureLump(
         continue; // a bad patch shouldn't take the whole texture set down
       }
 
-      // Blit, clipped to the texture rect.
-      for (let y = 0; y < img.height; y++) {
-        const ty = originY + y;
-        if (ty < 0 || ty >= height) continue;
-        for (let x = 0; x < img.width; x++) {
-          const tx = originX + x;
-          if (tx < 0 || tx >= width) continue;
+      patches.push({ originX, originY, img });
+      const x1 = Math.max(0, originX);
+      const x2 = Math.min(width, originX + img.width);
+      for (let tx = x1; tx < x2; tx++) colPatchCount[tx]++;
+    }
+
+    for (const { originX, originY, img } of patches) {
+      // Blit, clipped to the texture rect, matching vanilla r_data.c negative-originY semantics.
+      for (let x = 0; x < img.width; x++) {
+        const tx = originX + x;
+        if (tx < 0 || tx >= width) continue;
+        const singlePatchCol = colPatchCount[tx] === 1;
+        const baseY = singlePatchCol ? 0 : Math.max(0, originY);
+        const maxSrcY = !singlePatchCol && originY < 0 ? Math.max(0, img.height + originY) : img.height;
+        for (let y = 0; y < maxSrcY; y++) {
+          const ty = baseY + y;
+          if (ty < 0 || ty >= height) continue;
           const s = (y * img.width + x) * 2;
           if (img.data[s + 1] === 0) continue; // transparent source texel
           const d = (ty * width + tx) * 2;
