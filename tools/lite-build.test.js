@@ -8,6 +8,7 @@ import * as esbuild from 'esbuild';
 
 const EXTRAS = [
   'asset-fetch', 'christmas', 'christmas-greeting', 'controls-ui', 'crosshair', 'filter-config',
+  'input-recorder', 'input-recorder-ui',
   'mobile-config-ui', 'pbr', 'pbr-lights', 'postprocess-editor', 'postprocess-toolbar',
   'render-pack-ui', 'render-packs', 'stbar_side', 'texture-bundle',
   'upscaled', 'wad-store', 'wad-ui', 'water-pbr',

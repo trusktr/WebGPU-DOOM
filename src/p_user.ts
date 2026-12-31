@@ -322,3 +322,8 @@ export function P_PlayerThink(player: PPlayer, levelTime: number): void {
 export function isOnGround(): boolean {
   return onGround;
 }
+
+/** Restore the vanilla `onground` global (for exact mid-game recording snapshots). */
+export function P_SetOnGround(value: boolean): void {
+  onGround = value;
+}

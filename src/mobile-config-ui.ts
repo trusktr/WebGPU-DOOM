@@ -38,6 +38,8 @@ export interface MobileConfigStatus {
   packStatus: 'ready' | 'loading' | 'error';
   /** Short human label when packStatus !== 'ready' (e.g. 'Loading...', 'Unavailable'). */
   packStatusText?: string;
+  /** True when gameplay input recording or replay is currently active. */
+  recorderActive?: boolean;
 }
 
 export interface MobileConfigBindings {
@@ -187,11 +189,13 @@ export function wireMobileConfigUI(
   }
 
   const controlsPanel = doc.querySelector<HTMLElement>('#controls-panel');
+  const recPanel = doc.querySelector<HTMLElement>('#rec-panel');
   const filterPanel = doc.querySelector<HTMLElement>('#filter-panel');
   const packSel = doc.querySelector<HTMLElement>('#render-pack');
   const packWrap = (packSel && typeof packSel.closest === 'function' ? packSel.closest<HTMLElement>('.c-pack') : null)
     ?? doc.querySelector<HTMLElement>('#toolbar .c-pack');
   const controlsBtn = doc.querySelector<HTMLElement>('#controls-btn');
+  const recBtn = doc.querySelector<HTMLElement>('#rec-btn');
   const filtersBtn = doc.querySelector<HTMLElement>('#filters-btn');
   const helpAnchor = doc.querySelector<HTMLAnchorElement>('#help');
   const srcAnchor = doc.querySelector<HTMLAnchorElement>('#src');
@@ -326,6 +330,9 @@ export function wireMobileConfigUI(
   const controlsSlot = doc.createElement('div');
   controlsSlot.className = 'mcfg-controls-slot';
 
+  const recSlot = doc.createElement('div');
+  recSlot.className = 'mcfg-rec-slot';
+
   const filtersSlot = doc.createElement('div');
   filtersSlot.className = 'mcfg-filters-slot';
 
@@ -349,6 +356,7 @@ export function wireMobileConfigUI(
 
   if (hasFilters) {
     paneControls.appendChild(controlsSlot);
+    if (recPanel) paneControls.appendChild(recSlot);
     paneGraphics.appendChild(packCard);
     paneGraphics.appendChild(filtersSlot);
     paneGraphics.appendChild(metaCard);
@@ -357,6 +365,7 @@ export function wireMobileConfigUI(
   } else {
     paneControls.appendChild(packCard);
     paneControls.appendChild(controlsSlot);
+    if (recPanel) paneControls.appendChild(recSlot);
     bodyEl.appendChild(paneControls);
   }
 
@@ -371,6 +380,7 @@ export function wireMobileConfigUI(
   let activeTab: MobileConfigTab = 'controls';
   let packAnchor: DockAnchor | null = null;
   let controlsAnchor: DockAnchor | null = null;
+  let recAnchor: DockAnchor | null = null;
   let filterAnchor: DockAnchor | null = null;
   let backdropPointerDown = false;
   /** Element focused before the sheet opened, restored when it closes. */
@@ -441,17 +451,19 @@ export function wireMobileConfigUI(
       tabGraphicsBtn?.classList.toggle('is-active', showGraphics);
       tabGraphicsBtn?.setAttribute('aria-selected', String(showGraphics));
       if (controlsPanel) controlsPanel.hidden = !(openState && showControls);
+      if (recPanel) recPanel.hidden = !(openState && showControls);
       if (filterPanel) filterPanel.hidden = !(openState && showGraphics);
     } else {
       paneControls.hidden = false;
       if (controlsPanel) controlsPanel.hidden = !openState;
+      if (recPanel) recPanel.hidden = !openState;
     }
   };
 
   const syncStatus = (): void => {
     const st = bindings.getStatus();
     const graphicsCount = st.activeFilterCount + (st.nonDefaultPack ? 1 : 0);
-    const anyCustom = st.controlsCustomized || graphicsCount > 0;
+    const anyCustom = st.controlsCustomized || Boolean(st.recorderActive) || graphicsCount > 0;
 
     if (st.activeFilterCount > 0) {
       triggerBadge.textContent = String(st.activeFilterCount);
@@ -478,7 +490,7 @@ export function wireMobileConfigUI(
     }
 
     if (tabControlsDot) {
-      tabControlsDot.hidden = !st.controlsCustomized;
+      tabControlsDot.hidden = !(st.controlsCustomized || st.recorderActive);
     }
     if (tabGraphicsBadge) {
       if (graphicsCount > 0) {
@@ -527,6 +539,7 @@ export function wireMobileConfigUI(
     trigger.classList.remove('is-open');
     if (mobileMode) {
       if (controlsPanel) controlsPanel.hidden = true;
+      if (recPanel) recPanel.hidden = true;
       if (filterPanel) filterPanel.hidden = true;
     }
     const active = doc.activeElement as HTMLElement | null;
@@ -568,6 +581,7 @@ export function wireMobileConfigUI(
     if (mobileMode) return;
     const wasFilterOpen = Boolean(filterPanel && !filterPanel.hidden);
     const wasControlsOpen = Boolean(controlsPanel && !controlsPanel.hidden);
+    const wasRecOpen = Boolean(recPanel && !recPanel.hidden);
 
     mobileMode = true;
     packAnchor = dockNode(doc, packWrap, packSlot, 'mcfg-pack');
@@ -576,6 +590,12 @@ export function wireMobileConfigUI(
       controlsPanel.style.top = '';
       controlsPanel.style.left = '';
       controlsPanel.style.maxHeight = '';
+    }
+    recAnchor = dockNode(doc, recPanel, recSlot, 'mcfg-rec');
+    if (recPanel) {
+      recPanel.style.top = '';
+      recPanel.style.left = '';
+      recPanel.style.maxHeight = '';
     }
     if (hasFilters) {
       filterAnchor = dockNode(doc, filterPanel, filtersSlot, 'mcfg-filters');
@@ -586,10 +606,11 @@ export function wireMobileConfigUI(
 
     if (wasFilterOpen && hasFilters) {
       open('graphics');
-    } else if (wasControlsOpen) {
+    } else if (wasControlsOpen || wasRecOpen) {
       open('controls');
     } else {
       if (controlsPanel) controlsPanel.hidden = true;
+      if (recPanel) recPanel.hidden = true;
       if (filterPanel) filterPanel.hidden = true;
       syncStatus();
     }
@@ -604,15 +625,20 @@ export function wireMobileConfigUI(
 
     undockNode(packAnchor);
     undockNode(controlsAnchor);
+    undockNode(recAnchor);
     undockNode(filterAnchor);
     packAnchor = null;
     controlsAnchor = null;
+    recAnchor = null;
     filterAnchor = null;
 
     if (controlsPanel) controlsPanel.hidden = true;
+    if (recPanel) recPanel.hidden = true;
     if (filterPanel) filterPanel.hidden = true;
     controlsBtn?.setAttribute('aria-expanded', 'false');
     controlsBtn?.classList.remove('is-open');
+    recBtn?.setAttribute('aria-expanded', 'false');
+    recBtn?.classList.remove('is-open');
     filtersBtn?.setAttribute('aria-expanded', 'false');
     filtersBtn?.classList.remove('is-open');
 

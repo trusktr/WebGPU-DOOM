@@ -11,7 +11,8 @@
 import type { Wad } from './wad.js';
 import { FRACBITS } from './m_fixed.js';
 import { mobjInfo, states } from './info.js';
-import { G_SetupEmptyLevel, type Level } from './g_level.js';
+import { G_SetupEmptyLevel, type Level, type LevelOptions } from './g_level.js';
+import { P_SpawnLineSpecials } from './p_spec.js';
 import { allThinkers } from './p_tick.js';
 import { P_LevelTime, P_SetLevelTime } from './p_ticker.js';
 import { M_SetRandom, randomIndices } from './m_random.js';
@@ -698,11 +699,34 @@ export interface DeserializedGame {
 }
 
 /**
+ * Map every live mobj thinker to its deterministic 0-based serialization ID
+ * (matching the exact order assigned by `P_SerializeGame` / `P_DeserializeGame`).
+ */
+export function P_GetLiveMobjIdMap(): { byMobj: Map<PMobj, number>; byId: Map<number, PMobj> } {
+  const byMobj = new Map<PMobj, number>();
+  const byId = new Map<number, PMobj>();
+  let nextId = 0;
+  for (const t of allThinkers()) {
+    if (!t.removed && t.save?.kind === 'mobj') {
+      const mo = t.save.data as PMobj;
+      byMobj.set(mo, nextId);
+      byId.set(nextId, mo);
+      nextId++;
+    }
+  }
+  return { byMobj, byId };
+}
+
+/**
  * Rebuild a complete Level + live playsim from a validated SaveGameData.
  * Call P_InitSwitchList + P_RestoreButtons(result.buttons) after this when
  * wiring wall textures in the browser.
  */
-export function P_DeserializeGame(wad: Wad, data: SaveGameData): DeserializedGame {
+export function P_DeserializeGame(
+  wad: Wad,
+  data: SaveGameData,
+  opts: LevelOptions = {},
+): DeserializedGame {
   // Pre-check WAD map lump counts before touching any live playsim globals so
   // an incompatible save (wrong WAD version) aborts cleanly without side effects.
   const mapNum = wad.getNumForName(data.mapName);
@@ -715,7 +739,7 @@ export function P_DeserializeGame(wad: Wad, data: SaveGameData): DeserializedGam
     throw new Error(`Save geometry mismatch for ${data.mapName}`);
   }
 
-  const bare = G_SetupEmptyLevel(wad, data.mapName, data.skill);
+  const bare = G_SetupEmptyLevel(wad, data.mapName, data.skill, opts);
   const { map, sim, subSectorAt, sectorAt, exitRequested } = bare;
 
   // 1. Sectors (playsim + renderer map mirror).
@@ -761,6 +785,7 @@ export function P_DeserializeGame(wad: Wad, data: SaveGameData): DeserializedGam
     side.bottomTexture = sd.bottomTexture;
     side.midTexture = sd.midTexture;
   }
+  P_SpawnLineSpecials(sim.lines, map.sideDefs);
 
   // 3. Thinkers in exact saved execution order.
   const mobjs = new Map<number, PMobj>();

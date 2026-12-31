@@ -16,6 +16,26 @@ import {
   type WadStore,
 } from './wad-store.js';
 import { wireWadUI } from './wad-ui.js';
+import {
+  ALLOWED_REPLAY_CONSOLE_VERBS,
+  InputRecorder,
+  MAX_RECORDING_BYTES,
+  buildRecordingWadMeta,
+  checkVanillaLmpCompatibility,
+  exportRecordingToLmp,
+  formatDebugSnapshot,
+  importLmpToRecording,
+  isRecordingFileName,
+  makeRecordingFileName,
+  parseRecordingJson,
+  restoreStartState,
+  serializeRecording,
+  type InputRecording,
+  type LiveDebugSnapshot,
+  type RecordingSettings,
+  type ReplaySpeed,
+} from './input-recorder.js';
+import { wireRecorderUI, type RecorderLoadResult, type RecorderUIHandle } from './input-recorder-ui.js';
 import { loadTextures } from './textures.js';
 import { buildLevelGeometry, mapYToWorldZ, syncMapSectors } from './level.js';
 import { initSpriteDefs, buildSpriteList, isRenderableMobj } from './sprites.js';
@@ -231,9 +251,16 @@ export async function runGame(
   let skill = 2;
   let levelGen = 0; // bumped on every swap() so same-map restarts still trigger a wipe
   let didSecret = false;
+  let lastExitSecret = false;
+  let freshLevelPristine = true;
   let autoAimEnabled = true;
   let crosshairEnabled = false;
   const mouse = new MouseControls();
+  const recorder = import.meta.LITE ? null : new InputRecorder();
+  const currentRendererKind: 'webgpu' | 'webgl2' = renderer.clipZeroToOne ? 'webgpu' : 'webgl2';
+  const recordingWadMeta = import.meta.LITE ? null : buildRecordingWadMeta(wad, wadInfo);
+  let recorderUi: RecorderUIHandle | null = null;
+  let matchReplayVisuals = true;
   let cur = loadLevel(startMap, skill); // a level must exist before the first frame;
   // the title screen freezes it and the attract loop swaps it for the demo maps.
   statusBar.reset(cur.level.player);
@@ -351,6 +378,7 @@ export async function runGame(
   const levelIndex = (name: string): number => (parseInt(name.slice(3), 10) || 1) - 1;
 
   function enterIntermission(secret: boolean): void {
+    lastExitSecret = secret;
     renderer.automap.stop();
     const p = cur.level.player;
     const finished = cur.level.map.name;
@@ -376,10 +404,14 @@ export async function runGame(
   }
 
   /** The player is dead. Fire/use restarts the CURRENT level pistol-start. */
-  function respawn(): void {
+  function respawn(fromReplay = false): void {
+    if (!import.meta.LITE && !fromReplay && recorder?.mode === 'recording') {
+      recorder.recordEvent({ t: 'respawn' });
+    }
     pause.setUserPaused(false, performance.now());
     clearInput();
     swap(loadLevel(cur.level.map.name, skill)); // no carry — you lose it all
+    freshLevelPristine = true;
     mode = 'play';
     pause.clock.freeze(performance.now());
   }
@@ -442,6 +474,9 @@ export async function runGame(
     if (!cmd) return;
     consoleLog.push(`> ${cmd}`);
     const [verb, arg] = cmd.split(/\s+/);
+    if (!import.meta.LITE && recorder?.mode === 'recording' && ALLOWED_REPLAY_CONSOLE_VERBS.has(verb)) {
+      recorder.recordEvent({ t: 'console', cmd });
+    }
     const p = cur.level.player;
     switch (verb) {
       case 'god':
@@ -623,6 +658,10 @@ export async function runGame(
     const data = loadFromSlot(saveStorage, slot, wad);
     if (!data) return false;
     try {
+      if (!import.meta.LITE && recorder) {
+        if (recorder.mode === 'recording') recorder.stopRecording(cur.level);
+        else if (recorder.mode === 'replaying') recorder.takeOverPlay();
+      }
       const restored = P_DeserializeGame(wad, data);
       skill = restored.skill;
       demo = null;
@@ -633,11 +672,16 @@ export async function runGame(
       clearInput();
       if (renderer.automap.active) renderer.automap.toggle();
       swap(installLevel(restored.level, restored.buttons));
+      freshLevelPristine = false;
       mode = 'play';
       pause.clock.freeze(performance.now());
       hudMsg = '';
       hudMsgTimer = 0;
       loadSerial++;
+      if (!import.meta.LITE && recorder?.mode === 'armed') {
+        recHost?.startRecordingNow('snapshot');
+      }
+      if (!import.meta.LITE) recorderUi?.sync();
       return true;
     } catch {
       return false;
@@ -645,15 +689,24 @@ export async function runGame(
   }
   const menu = new Menu({
     newGame: (chosen, ep = 1) => {
+      if (!import.meta.LITE && recorder) {
+        if (recorder.mode === 'recording') recorder.stopRecording(cur.level);
+        else if (recorder.mode === 'replaying') recorder.takeOverPlay();
+      }
       skill = chosen;
       didSecret = false;
       demo = null;                    // leave the attract demo
       pause.setUserPaused(false, performance.now());
       clearInput();
       swap(loadLevel(`E${ep}M1`, skill)); // fresh player, no carry
+      freshLevelPristine = true;
       mode = 'play';
       pause.clock.freeze(performance.now());
       menu.close();
+      if (!import.meta.LITE && recorder?.mode === 'armed') {
+        recHost?.startRecordingNow('fresh');
+      }
+      if (!import.meta.LITE) recorderUi?.sync();
     },
     onActiveChange: (active) => {
       const { shouldExitPointerLock, shouldClearInput } = pause.onMenuActiveChange(active, performance.now());
@@ -662,6 +715,10 @@ export async function runGame(
       if (!active) input.clearMouse();
     },
     endGame: () => {
+      if (!import.meta.LITE && recorder) {
+        if (recorder.mode === 'recording') recorder.stopRecording(cur.level);
+        else if (recorder.mode === 'replaying') recorder.takeOverPlay();
+      }
       didSecret = false;
       pause.setUserPaused(false, performance.now());
       clearInput();
@@ -669,8 +726,13 @@ export async function runGame(
       releasePointerLock();
       demoSeq = -1;
       advanceDemo();
+      if (!import.meta.LITE) recorderUi?.sync();
     },
     quitGame: () => {
+      if (!import.meta.LITE && recorder) {
+        if (recorder.mode === 'recording') recorder.stopRecording(cur.level);
+        else if (recorder.mode === 'replaying') recorder.takeOverPlay();
+      }
       didSecret = false;
       pause.setUserPaused(false, performance.now());
       clearInput();
@@ -679,6 +741,7 @@ export async function runGame(
       S_StopMusic();
       demoSeq = -1;
       advanceDemo();
+      if (!import.meta.LITE) recorderUi?.sync();
       if (wad.checkNumForName('ENDOOM') >= 0) {
         dismissEndoom?.();
         dismissEndoom = showEndoomOverlay(wad.lump('ENDOOM'), () => {
@@ -836,7 +899,11 @@ export async function runGame(
     },
     toggleAutomap: () => {
       if (mode === 'play' && !menu.active && !consoleOpen && cur.level.player.state !== PST_DEAD) {
+        if (!import.meta.LITE && recorder?.mode === 'replaying') return;
         renderer.automap.toggle();
+        if (!import.meta.LITE && recorder?.mode === 'recording') {
+          recorder.recordEvent({ t: 'automap', active: renderer.automap.active });
+        }
       }
     },
     automapKey: (code, down) => {
@@ -996,6 +1063,23 @@ export async function runGame(
       return;
     }
     if (menu.active) return;
+    // Replay debug hotkeys (Space = Play/Pause, . = Step +1 Tic) and input isolation.
+    if (!import.meta.LITE && recorder?.mode === 'replaying') {
+      if (e.code === 'Space') {
+        if (!e.repeat) {
+          recorder.toggleReplayPause();
+          recorderUi?.sync();
+        }
+        e.preventDefault();
+        return;
+      }
+      if (e.code === 'Period') {
+        if (!e.repeat) recHost?.stepReplayOneTic();
+        e.preventDefault();
+        return;
+      }
+      return;
+    }
     // Any non-modifier key during the title/attract loop brings up the menu (DOOM's behaviour).
     if (mode === 'attract' || mode === 'title') {
       if (isModifierOnlyKey(e.code)) return;
@@ -1026,7 +1110,12 @@ export async function runGame(
     }
     // Automap: Tab toggles it (ignore auto-repeat); +/-/0/F/G/M/C/arrows control it while open.
     if (mode === 'play' && e.code === 'Tab') {
-      if (!e.repeat) renderer.automap.toggle();
+      if (!e.repeat) {
+        renderer.automap.toggle();
+        if (!import.meta.LITE && recorder?.mode === 'recording') {
+          recorder.recordEvent({ t: 'automap', active: renderer.automap.active });
+        }
+      }
       e.preventDefault();
       return;
     }
@@ -1035,7 +1124,12 @@ export async function runGame(
     // still match while the automap is open (matching vanilla ST_Responder before AM_Responder).
     if (mode === 'play' && !e.repeat && !freeCam.active && !e.altKey && !e.ctrlKey && !e.metaKey) {
       const ch = cheatCharFromKeyEvent(e.key, e.code);
-      if (ch) M_CheatKey(ch, cur.level.player, cheatEnv);
+      if (ch) {
+        if (!import.meta.LITE && recorder?.mode === 'recording') {
+          recorder.recordEvent({ t: 'cheat', text: ch });
+        }
+        M_CheatKey(ch, cur.level.player, cheatEnv);
+      }
     }
     if (renderer.automap.key(e.code, true, e.repeat)) {
       const msg = renderer.automap.consumeMessage();
@@ -1109,6 +1203,7 @@ export async function runGame(
       return;
     }
     if (consoleOpen) return;
+    if (!import.meta.LITE && recorder?.mode === 'replaying') return;
     // On intermission or finale, a click advances/skips; don't grab the pointer.
     if (mode === 'intermission' || mode === 'finale') { interAdvance = true; return; }
     // On title/credits/attract screens, clicking opens the menu instead of grabbing pointer lock.
@@ -1167,20 +1262,25 @@ export async function runGame(
     mouse.onMouseMove(e.movementX, e.movementY);
   });
 
-  /** g_game.c G_BuildTiccmd. */
-  function buildTicCmd(): void {
+  /** g_game.c G_BuildTiccmd. Returns direct weapon ID when touch weapon cycling latched one. */
+  function buildTicCmd(): number | undefined {
     const player = cur.level.player;
     const cmd = player.cmd;
+    let directWeapon: number | undefined;
     if (freeCam.active) { weaponRequest = null; }
     // Keyboard movement/turning, Alt-strafe, fire/use (mouse X is owned by MouseControls below).
     input.buildTicCmd(cmd, freeCam.active, 0);
     if (freeCam.active) {
       mouse.clearAccumulators();
-      return;
+      return undefined;
     }
     if (weaponRequest !== null) {
-      if ('slot' in weaponRequest) cmd.buttons |= encodeWeaponChangeButton(weaponRequest.slot);
-      else P_SetPendingWeapon(player, weaponRequest.weapon);
+      if ('slot' in weaponRequest) {
+        cmd.buttons |= encodeWeaponChangeButton(weaponRequest.slot);
+      } else {
+        directWeapon = weaponRequest.weapon;
+        P_SetPendingWeapon(player, weaponRequest.weapon);
+      }
       weaponRequest = null;
     }
 
@@ -1210,7 +1310,323 @@ export async function runGame(
     } else {
       player.pitch = 0;
     }
+    return directWeapon;
   }
+
+  // --- input recording & deterministic replay host (compiled out of LITE) ---
+  const recHost = import.meta.LITE || !recorder || !recordingWadMeta ? null : (() => {
+    const captureCurrentSettings = (): RecordingSettings => ({
+      autoAim: autoAimEnabled,
+      verticalLook: mouse.verticalLook,
+      mouseMove: mouse.mouseMove,
+      invertY: mouse.invertY,
+      alwaysRun: input.alwaysRun,
+      crosshair: crosshairEnabled,
+      sensitivity: mouse.sensitivity,
+      renderPack: renderPacks?.activeId ?? RETRO_PACK_ID,
+      filters: renderer.postProcess ? renderer.postProcess.getFilterConfig() : null,
+      waterPbr: renderer.postProcess
+        ? renderer.postProcess.isWaterPbrEnabled()
+        : (renderPacks?.activePack.materials?.liquidPbr ?? false),
+      renderer: currentRendererKind,
+      screenSize,
+    });
+
+    const startRecordingNow = (kind: 'fresh' | 'snapshot'): InputRecording => {
+      M_ResetCheatBuffer();
+      const rec = recorder.startRecording({
+        kind,
+        level: cur.level,
+        skill,
+        wadMeta: recordingWadMeta,
+        settings: captureCurrentSettings(),
+        noMonsters: false,
+        automapActive: renderer.automap.active,
+      });
+      recorderUi?.sync();
+      return rec;
+    };
+
+    const startRecordingFresh = (): InputRecording => {
+      if (recorder.mode === 'recording') recorder.stopRecording(cur.level);
+      else if (recorder.mode === 'replaying') recorder.takeOverPlay();
+      const targetMap = mode === 'play' ? cur.level.map.name : startMap;
+      menu.close();
+      consoleOpen = false;
+      didSecret = false;
+      demo = null;
+      devFrozen = false;
+      deadAdvance = false;
+      interAdvance = false;
+      pause.setUserPaused(false, performance.now());
+      pause.setToolbarPause(false, performance.now());
+      clearInput();
+      swap(loadLevel(targetMap, skill));
+      freshLevelPristine = true;
+      mode = 'play';
+      pause.clock.freeze(performance.now());
+      lastScreenKey = `${mode}:${levelGen}:${cur.level.map.name}:${pageName}:${finale.stage}:${loadSerial}`;
+      return startRecordingNow('fresh');
+    };
+
+    const buildLiveDebugSnapshot = (): LiveDebugSnapshot => {
+      const p = cur.level.player;
+      const mo = p.mo;
+      const { prndIndex } = randomIndices();
+      const rMode = recorder.mode;
+      const curTic = rMode === 'recording'
+        ? recorder.totalTics
+        : rMode === 'replaying'
+          ? recorder.replayTic
+          : P_LevelTime();
+      return {
+        mode: rMode,
+        tic: curTic,
+        totalTics: recorder.totalTics,
+        map: cur.level.map.name,
+        skill,
+        levelTime: P_LevelTime(),
+        x: mo?.x ?? 0,
+        y: mo?.y ?? 0,
+        z: mo?.z ?? 0,
+        angle: mo ? (mo.angle >>> 0) : 0,
+        pitch: p.pitch,
+        prndindex: prndIndex,
+        health: p.health,
+        armorPoints: p.armorPoints,
+        ammo: [...p.ammo],
+        syncStatus: recorder.syncStatus,
+        verifiedChecksums: recorder.verifiedChecksums,
+        totalChecksums: recorder.totalChecksums,
+        desync: recorder.desync,
+        wadTitle: wadInfo.title,
+        wadFingerprint: recordingWadMeta.fingerprint,
+        renderer: currentRendererKind,
+        renderPack: renderPacks?.activeId ?? RETRO_PACK_ID,
+        waterPbr: renderer.postProcess
+          ? renderer.postProcess.isWaterPbrEnabled()
+          : (renderPacks?.activePack.materials?.liquidPbr ?? false),
+        recordedRenderer: recorder.recording?.sourceFormat === 'doomrec' ? recorder.recording.settings.renderer : undefined,
+        wadWarning: recorder.wadWarning,
+      };
+    };
+
+    const applyRecordingVisualSettings = async (settings: RecordingSettings): Promise<void> => {
+      screenSize = settings.screenSize;
+      statusBarVisible = screenSize < 8;
+      if (renderPacks && settings.renderPack && renderPacks.activeId !== settings.renderPack) {
+        if (renderPacks.registry.find(settings.renderPack)) {
+          await renderPacks.select(settings.renderPack);
+        }
+      }
+      if (renderer.postProcess) {
+        if (settings.filters) renderer.postProcess.setFilterConfig(settings.filters);
+        renderer.postProcess.setWaterPbrEnabled(settings.waterPbr);
+      }
+    };
+
+    const applyReplayStartState = (rec: InputRecording): void => {
+      menu.close();
+      consoleOpen = false;
+      pause.setUserPaused(false, performance.now());
+      pause.setToolbarPause(false, performance.now());
+      clearInput();
+      releasePointerLock();
+      M_ResetCheatBuffer();
+      const restored = restoreStartState(wad, rec.start);
+      skill = restored.skill;
+      demo = null;
+      devFrozen = false;
+      deadAdvance = false;
+      interAdvance = false;
+      pendingFinale = false;
+      swap(installLevel(restored.level, restored.buttons));
+      // Re-apply recorded initial pitch, autoAim, and automap AFTER swap() resets them.
+      cur.level.player.pitch = rec.start.pitch;
+      cur.level.player.autoAim = rec.start.autoAim;
+      if (rec.start.automapActive && !renderer.automap.active) {
+        renderer.automap.toggle();
+      }
+      P_ConsumeGeoDirty();
+      P_ConsumeScrollDirty();
+      freshLevelPristine = false;
+      mode = 'play';
+      hudMsg = '';
+      hudMsgTimer = 0;
+      loadSerial++;
+      pause.clock.freeze(performance.now());
+      lastScreenKey = `${mode}:${levelGen}:${cur.level.map.name}:${pageName}:${finale.stage}:${loadSerial}`;
+    };
+
+    const executeOneReplayTic = (): boolean => {
+      if (recorder.mode !== 'replaying') return false;
+      const tic = recorder.peekNextReplayTic();
+      if (!tic) return false;
+      const [f, s, a, b, ex] = tic;
+
+      if (ex?.ev) {
+        for (const ev of ex.ev) {
+          if (ev.t === 'cheat') {
+            for (const ch of ev.text) {
+              M_CheatKey(ch, cur.level.player, cheatEnv);
+            }
+          } else if (ev.t === 'console') {
+            runConsole(ev.cmd);
+          } else if (ev.t === 'automap') {
+            if (renderer.automap.active !== ev.active) renderer.automap.toggle();
+          } else if (ev.t === 'respawn') {
+            respawn(true);
+          } else if (ev.t === 'nextLevel') {
+            swap(loadLevel(ev.map, skill, cur.level.player));
+            mode = 'play';
+            lastScreenKey = `${mode}:${levelGen}:${cur.level.map.name}:${pageName}:${finale.stage}:${loadSerial}`;
+          }
+        }
+      }
+
+      const p = cur.level.player;
+      if (ex?.aa !== undefined) p.autoAim = ex.aa;
+      if (ex?.p !== undefined) p.pitch = ex.p;
+      if (ex?.w !== undefined) P_SetPendingWeapon(p, ex.w);
+      p.cmd.forwardMove = f;
+      p.cmd.sideMove = s;
+      p.cmd.angleTurn = a;
+      p.cmd.buttons = b;
+
+      if (p.mo) S_UpdateSounds(p.mo);
+      P_Ticker([p]);
+      if (p.mo) S_UpdateSounds(p.mo);
+      statusBar.tick(p);
+      if (renderer.automap.active) renderer.automap.tick();
+      else if (p.mo) AM_Reveal(p.mo);
+
+      const desync = recorder.commitReplayTic(cur.level);
+      if (desync) {
+        showHudMessage(`REPLAY DESYNC @ TIC ${desync.tic} (${desync.fields.join(', ')})`, true);
+      }
+
+      const exit = cur.level.exitRequested();
+      if (exit && !recorder.peekUpcomingNextLevel()) {
+        recorder.setReplayPaused(true);
+      }
+      return true;
+    };
+
+    const stepReplayOneTic = (): boolean => {
+      if (recorder.mode !== 'replaying') return false;
+      recorder.setReplayPaused(true);
+      const ran = executeOneReplayTic();
+      if (ran) {
+        const switchFlipped = P_ConsumeGeoDirty();
+        const wallScrolled = P_ConsumeScrollDirty();
+        if (syncSectorHeights() || switchFlipped || wallScrolled) rebuildGeometry();
+      }
+      recorderUi?.sync();
+      return ran;
+    };
+
+    const takeOverFromReplay = (): void => {
+      if (recorder.mode !== 'replaying') return;
+      recorder.takeOverPlay();
+      cur.level.player.autoAim = autoAimEnabled;
+      clearInput();
+      pause.setUserPaused(false, performance.now());
+      pause.clock.freeze(performance.now());
+      recorderUi?.sync();
+    };
+
+    const triggerBlobDownload = (blob: Blob, filename: string): void => {
+      if (typeof document === 'undefined' || typeof URL === 'undefined') return;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    };
+
+    const beginReplay = async (
+      rec: InputRecording,
+      fileName: string,
+      wadWarning: string | null,
+      applyVisuals: boolean,
+    ): Promise<RecorderLoadResult> => {
+      try {
+        if (applyVisuals && rec.sourceFormat !== 'lmp') {
+          await applyRecordingVisualSettings(rec.settings);
+        }
+        applyReplayStartState(rec);
+        recorder.startReplay(rec, fileName, wadWarning);
+        recorderUi?.sync();
+        if (wadWarning) {
+          return { ok: true, message: wadWarning, kind: 'warn' };
+        }
+        return {
+          ok: true,
+          message: `Loaded ${fileName || rec.start.map} (${rec.tics.length} tics on ${rec.start.map})`,
+          kind: 'success',
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          message: err instanceof Error ? err.message : 'Failed to start replay.',
+          kind: 'error',
+        };
+      }
+    };
+
+    const loadRecordingFromJson = async (
+      json: string,
+      fileName = 'recording.doomrec.json',
+      applyVisuals = matchReplayVisuals,
+    ): Promise<RecorderLoadResult> => {
+      const parsed = parseRecordingJson(json, wad, recordingWadMeta);
+      if (!parsed.ok) {
+        return { ok: false, message: parsed.error, kind: 'error' };
+      }
+      return beginReplay(parsed.recording, fileName, parsed.wadWarning, applyVisuals);
+    };
+
+    const loadRecordingFromLmp = async (
+      bytes: Uint8Array,
+      fileName = 'demo.lmp',
+    ): Promise<RecorderLoadResult> => {
+      try {
+        const rec = importLmpToRecording(fileName, bytes, recordingWadMeta);
+        if (wad.checkNumForName(rec.start.map) < 0) {
+          return {
+            ok: false,
+            message: `Demo map ${rec.start.map} is not in the currently loaded WAD.`,
+            kind: 'error',
+          };
+        }
+        return beginReplay(rec, fileName, null, false);
+      } catch (err) {
+        return {
+          ok: false,
+          message: err instanceof Error ? err.message : 'Invalid .lmp demo file.',
+          kind: 'error',
+        };
+      }
+    };
+
+    return {
+      startRecordingNow,
+      startRecordingFresh,
+      buildLiveDebugSnapshot,
+      applyReplayStartState,
+      executeOneReplayTic,
+      stepReplayOneTic,
+      takeOverFromReplay,
+      triggerBlobDownload,
+      beginReplay,
+      loadRecordingFromJson,
+      loadRecordingFromLmp,
+    };
+  })();
   // --- moving sectors ------------------------------------------------------
   // The playsim moves sector heights in fixed_t and can swap floor/ceiling
   // flats dynamically (e.g. rising nukage bridges). Mirror both back into the
@@ -1359,10 +1775,20 @@ export async function runGame(
           S_Start();
           S_ChangeMusic(finaleMusicFor(hasLump), true);
         } else {
+          if (!import.meta.LITE && recorder?.mode === 'recording') {
+            recorder.recordEvent({ t: 'nextLevel', map: pendingMap, secret: lastExitSecret });
+          }
           swap(loadLevel(pendingMap, skill, player));
+          freshLevelPristine = false;
           mode = 'play';
         }
         return;
+      }
+    } else if (!import.meta.LITE && recorder?.mode === 'replaying' && recHost) {
+      pause.clock.drain();
+      const steps = recorder.advanceReplayClock(wipeDt);
+      for (let i = 0; i < steps; i++) {
+        if (!recHost.executeOneReplayTic()) break;
       }
     } else {
       while (pause.clock.hasTic()) {
@@ -1394,8 +1820,19 @@ export async function runGame(
 
         if (devFrozen) { pause.clock.drain(); break; } // dev screenshot: hold the pose
         if (player.mo) S_UpdateSounds(player.mo);
-        buildTicCmd();
+        const directWeapon = buildTicCmd();
+        if (!import.meta.LITE && recorder?.mode === 'recording') {
+          recorder.recordPreTic(player.cmd, {
+            pitch: player.pitch,
+            autoAim: player.autoAim,
+            directWeapon,
+          });
+        }
         P_Ticker([player]);
+        freshLevelPristine = false;
+        if (!import.meta.LITE && recorder?.mode === 'recording') {
+          recorder.recordPostTic(cur.level);
+        }
         if (player.mo) S_UpdateSounds(player.mo);
         statusBar.tick(player);
         // Reveal is a side effect of drawing the 3D view (as in DOOM, where the
@@ -1698,6 +2135,10 @@ export async function runGame(
 
     renderer.present(wipeDt);
 
+    if (!import.meta.LITE && recorder && recorderUi && (recorder.mode !== 'idle' || recorderUi.isOpen())) {
+      recorderUi.sync();
+    }
+
     // Sync touch HUD mode & button indicators (skipped entirely on desktop).
     if (touchDetector.isActive()) {
       let touchScreen: TouchScreenMode;
@@ -1778,7 +2219,118 @@ export async function runGame(
         await resetToSharewareWad(wadStore);
         reloadPage();
       },
+      onOtherFile: async (file: File) => {
+        if (!isRecordingFileName(file.name) || !recorderUi) return false;
+        await recorderUi.handleExternalFile(file);
+        return true;
+      },
     });
+
+    if (recorder && recHost) {
+      recorderUi = wireRecorderUI(canvas, {
+        getState: () => {
+          const rec = recorder.recording;
+          return {
+            snapshot: recHost.buildLiveDebugSnapshot(),
+            inPlay: mode === 'play',
+            hasRecording: rec !== null && rec.tics.length > 0,
+            loadedName: recorder.loadedName,
+            recordingKind: rec?.start.kind ?? null,
+            replayPaused: recorder.replayPaused,
+            replayFinished: recorder.replayFinished,
+            replaySpeed: recorder.replaySpeed,
+            matchVisuals: matchReplayVisuals,
+            lmpCompat: rec && rec.tics.length > 0 ? checkVanillaLmpCompatibility(rec) : null,
+          };
+        },
+        startRecordingHere: () => {
+          if (mode === 'play') {
+            const kind = freshLevelPristine && P_LevelTime() === 0 ? 'fresh' : 'snapshot';
+            recHost.startRecordingNow(kind);
+          } else {
+            recorder.arm();
+            recorderUi?.sync();
+          }
+        },
+        startRecordingFresh: () => {
+          recHost.startRecordingFresh();
+        },
+        armRecording: () => {
+          recorder.arm();
+          recorderUi?.sync();
+        },
+        cancelArmed: () => {
+          recorder.cancelArm();
+          recorderUi?.sync();
+        },
+        stopRecording: () => {
+          recorder.stopRecording(cur.level);
+          recorderUi?.sync();
+        },
+        exportJson: () => {
+          const rec = recorder.recording;
+          if (!rec) return;
+          const json = serializeRecording(rec);
+          recHost.triggerBlobDownload(
+            new Blob([json], { type: 'application/json' }),
+            makeRecordingFileName(rec, 'doomrec.json'),
+          );
+        },
+        exportLmp: () => {
+          const rec = recorder.recording;
+          if (!rec) return;
+          const lmpBytes = exportRecordingToLmp(rec);
+          const buf = lmpBytes.buffer.slice(lmpBytes.byteOffset, lmpBytes.byteOffset + lmpBytes.byteLength) as ArrayBuffer;
+          recHost.triggerBlobDownload(
+            new Blob([buf], { type: 'application/octet-stream' }),
+            makeRecordingFileName(rec, 'lmp'),
+          );
+        },
+        loadFile: async (file: File, applyVisuals: boolean) => {
+          if (file.size > MAX_RECORDING_BYTES) {
+            return { ok: false, message: 'Recording file exceeds 64 MB size limit.', kind: 'error' };
+          }
+          if (/\.lmp$/i.test(file.name)) {
+            const bytes = new Uint8Array(await file.arrayBuffer());
+            return recHost.loadRecordingFromLmp(bytes, file.name);
+          }
+          const text = await file.text();
+          return recHost.loadRecordingFromJson(text, file.name, applyVisuals);
+        },
+        replayLoaded: async (applyVisuals: boolean) => {
+          const rec = recorder.recording;
+          if (!rec) return { ok: false, message: 'No recording loaded.', kind: 'error' };
+          return recHost.beginReplay(rec, recorder.loadedName, recorder.wadWarning, applyVisuals);
+        },
+        setMatchVisuals: (on: boolean) => {
+          matchReplayVisuals = on;
+        },
+        toggleReplayPause: () => {
+          recorder.toggleReplayPause();
+          recorderUi?.sync();
+        },
+        stepOneTic: () => {
+          recHost.stepReplayOneTic();
+        },
+        setReplaySpeed: (sp: ReplaySpeed) => {
+          recorder.setReplaySpeed(sp);
+          recorderUi?.sync();
+        },
+        restartReplay: () => {
+          const rec = recorder.recording;
+          if (!rec) return;
+          recHost.applyReplayStartState(rec);
+          recorder.resetReplayCursor(false);
+          recorderUi?.sync();
+        },
+        takeOverPlay: () => {
+          recHost.takeOverFromReplay();
+        },
+        onActivityChange: () => {
+          mobileConfigUi?.syncStatus();
+        },
+      });
+    }
 
     mobileConfigUi = wireMobileConfigUI(canvas, {
       isTouchActive: () => touchDetector.isActive(),
@@ -1801,9 +2353,13 @@ export async function runGame(
             : renderPacks.status === 'error'
               ? 'Pack unavailable'
               : undefined,
+          recorderActive: Boolean(recorder && recorder.mode !== 'idle'),
         };
       },
-      syncControls: () => controlsUi?.sync(),
+      syncControls: () => {
+        controlsUi?.sync();
+        recorderUi?.sync();
+      },
       onOpenChange: (open) => {
         const fx = pause.setWebConfigOpen(open, performance.now());
         if (fx.shouldClearInput) clearInput();
@@ -1844,6 +2400,81 @@ export async function runGame(
           : (renderPacks.activePack.materials?.liquidPbr ?? false);
       },
       registerRenderPack(pack: RenderPack): void { renderPackRegistry.register(pack); },
+      recorder: recorder && recHost ? {
+        getStatus(): LiveDebugSnapshot & {
+          replayPaused: boolean;
+          replayFinished: boolean;
+          replaySpeed: ReplaySpeed;
+          hasRecording: boolean;
+          lmpCompatible: boolean;
+        } {
+          const rec = recorder.recording;
+          return {
+            ...recHost.buildLiveDebugSnapshot(),
+            replayPaused: recorder.replayPaused,
+            replayFinished: recorder.replayFinished,
+            replaySpeed: recorder.replaySpeed,
+            hasRecording: rec !== null && rec.tics.length > 0,
+            lmpCompatible: Boolean(rec && rec.tics.length > 0 && checkVanillaLmpCompatibility(rec).compatible),
+          };
+        },
+        startRecording(opts: { fresh?: boolean } = {}): boolean {
+          if (opts.fresh) return recHost.startRecordingFresh() !== null;
+          if (mode === 'play') {
+            const kind = freshLevelPristine && P_LevelTime() === 0 ? 'fresh' : 'snapshot';
+            return recHost.startRecordingNow(kind) !== null;
+          }
+          recorder.arm();
+          recorderUi?.sync();
+          return true;
+        },
+        armRecording(): void {
+          recorder.arm();
+          recorderUi?.sync();
+        },
+        stopRecording(): InputRecording | null {
+          const rec = recorder.stopRecording(cur.level);
+          recorderUi?.sync();
+          return rec;
+        },
+        exportJson(): string | null {
+          return recorder.recording ? serializeRecording(recorder.recording) : null;
+        },
+        exportLmp(): Uint8Array | null {
+          if (!recorder.recording) return null;
+          const compat = checkVanillaLmpCompatibility(recorder.recording);
+          return compat.compatible ? exportRecordingToLmp(recorder.recording) : null;
+        },
+        loadRecordingJson(
+          json: string,
+          fileName = 'recording.doomrec.json',
+          opts: { applyVisualSettings?: boolean } = {},
+        ): Promise<RecorderLoadResult> {
+          return recHost.loadRecordingFromJson(json, fileName, opts.applyVisualSettings ?? matchReplayVisuals);
+        },
+        loadRecordingLmp(bytes: Uint8Array, fileName = 'demo.lmp'): Promise<RecorderLoadResult> {
+          return recHost.loadRecordingFromLmp(bytes, fileName);
+        },
+        replayPause(): void { recorder.setReplayPaused(true); recorderUi?.sync(); },
+        replayPlay(): void { recorder.setReplayPaused(false); recorderUi?.sync(); },
+        replayTogglePause(): boolean {
+          const p = recorder.toggleReplayPause();
+          recorderUi?.sync();
+          return p;
+        },
+        replayStepTic(): boolean { return recHost.stepReplayOneTic(); },
+        replaySetSpeed(sp: ReplaySpeed): void { recorder.setReplaySpeed(sp); recorderUi?.sync(); },
+        replayRestart(): boolean {
+          const rec = recorder.recording;
+          if (!rec) return false;
+          recHost.applyReplayStartState(rec);
+          recorder.resetReplayCursor(false);
+          recorderUi?.sync();
+          return true;
+        },
+        takeOverPlay(): void { recHost.takeOverFromReplay(); },
+        getDebugText(): string { return formatDebugSnapshot(recHost.buildLiveDebugSnapshot()); },
+      } : null,
     });
   }
 

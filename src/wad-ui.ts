@@ -19,6 +19,11 @@ export interface WadUIController {
   loadFile(file: File): Promise<WadApplyResult>;
   clearPwads(): Promise<void>;
   resetToShareware(): Promise<void>;
+  /**
+   * Optional handler for non-.wad viewport drops (e.g. `.doomrec.json` or `.lmp`
+   * gameplay recordings). Return true when the file was claimed.
+   */
+  onOtherFile?: (file: File) => boolean | Promise<boolean>;
 }
 
 export interface WadUIEnv {
@@ -263,11 +268,15 @@ export function wireWadUI(
 
   const dropTitle = doc.createElement('div');
   dropTitle.className = 'wad-drop-overlay-title';
-  dropTitle.textContent = 'Drop .WAD file to load';
+  dropTitle.textContent = controller.onOtherFile
+    ? 'Drop .WAD, .doomrec.json, or .lmp file'
+    : 'Drop .WAD file to load';
 
   const dropSub = doc.createElement('div');
   dropSub.className = 'wad-drop-overlay-sub';
-  dropSub.textContent = 'Supports Ultimate DOOM (DOOM.WAD), Registered DOOM, Freedoom: Phase 1, and PWADs';
+  dropSub.textContent = controller.onOtherFile
+    ? 'Loads Ultimate DOOM / Freedoom WADs, PWADs, or gameplay input recordings'
+    : 'Supports Ultimate DOOM (DOOM.WAD), Registered DOOM, Freedoom: Phase 1, and PWADs';
 
   dropBox.appendChild(dropTitle);
   dropBox.appendChild(dropSub);
@@ -488,8 +497,20 @@ export function wireWadUI(
     dropZone.classList.remove('is-dragover');
     const files = e.dataTransfer?.files;
     if (!files || files.length === 0) return;
-    const wadFile = Array.from(files).find((f) => /\.wad$/i.test(f.name)) ?? files[0];
-    if (wadFile) void handleSelectedFile(wadFile);
+    const list = Array.from(files);
+    const wadFile = list.find((f) => /\.wad$/i.test(f.name));
+    if (wadFile) {
+      void handleSelectedFile(wadFile);
+      return;
+    }
+    if (controller.onOtherFile) {
+      const otherFile = list[0];
+      void Promise.resolve(controller.onOtherFile(otherFile)).then((handled) => {
+        if (!handled) void handleSelectedFile(otherFile);
+      });
+      return;
+    }
+    if (list[0]) void handleSelectedFile(list[0]);
   };
 
   const onPanelKeyDown = (e: KeyboardEvent): void => {

@@ -102,3 +102,58 @@ export function P_BlockThingsIterator(
   }
   return true;
 }
+
+/**
+ * Snapshot exact head-to-tail mobj ID order for every blockmap cell with >= 2
+ * mobjs so mid-game recording snapshots preserve exact PIT_CheckThing order.
+ */
+export function P_SnapshotBlockLinkOrder(
+  mobjIdOf: ReadonlyMap<PMobj, number>,
+): Array<[number, number[]]> {
+  const out: Array<[number, number[]]> = [];
+  for (let idx = 0; idx < blockLinks.length; idx++) {
+    let m = blockLinks[idx];
+    if (!m || !m.bnext) continue;
+    const ids: number[] = [];
+    while (m) {
+      const id = mobjIdOf.get(m);
+      if (id !== undefined) ids.push(id);
+      m = m.bnext;
+    }
+    if (ids.length >= 2) out.push([idx, ids]);
+  }
+  return out;
+}
+
+/**
+ * Re-thread blockmap cells to match a captured head-to-tail mobj ID order.
+ * Only relinks mobjs already occupying that cell.
+ */
+export function P_RestoreBlockLinkOrder(
+  orders: ReadonlyArray<readonly [number, readonly number[]]>,
+  mobjById: ReadonlyMap<number, PMobj>,
+): void {
+  for (const [idx, ids] of orders) {
+    if (!Number.isInteger(idx) || idx < 0 || idx >= blockLinks.length) continue;
+    const existing = new Set<PMobj>();
+    for (let m = blockLinks[idx]; m; m = m.bnext) existing.add(m);
+    if (existing.size < 2) continue;
+    const ordered: PMobj[] = [];
+    const seen = new Set<PMobj>();
+    for (const id of ids) {
+      const mo = mobjById.get(id);
+      if (mo && existing.has(mo) && !seen.has(mo)) {
+        seen.add(mo);
+        ordered.push(mo);
+      }
+    }
+    for (const mo of existing) {
+      if (!seen.has(mo)) ordered.push(mo);
+    }
+    blockLinks[idx] = ordered[0] ?? null;
+    for (let i = 0; i < ordered.length; i++) {
+      ordered[i].bprev = i > 0 ? ordered[i - 1] : null;
+      ordered[i].bnext = i + 1 < ordered.length ? ordered[i + 1] : null;
+    }
+  }
+}
